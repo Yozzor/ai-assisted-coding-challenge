@@ -62,16 +62,25 @@ app.MapGet("/api/rates", (
     DateTime date,
     ExchangeRateSources source,
     ExchangeRateFrequencies frequency,
-    IExchangeRateRepository repository) =>
+    IExchangeRateRepository repository,
+    ILogger<Program> logger) =>
 {
-    var rate = repository.GetRate(from, to, date, source, frequency);
-
-    if (rate == null)
+    try
     {
-        return Results.NotFound(new { error = $"No exchange rate found for {from} to {to} on {date:yyyy-MM-dd}" });
-    }
+        var rate = repository.GetRate(from, to, date, source, frequency);
 
-    return Results.Ok(new ExchangeRateResponse(from, to, date, source.ToString(), frequency.ToString(), rate.Value));
+        if (rate == null)
+        {
+            return Results.NotFound(new { error = $"No exchange rate found for {from} to {to} on {date:yyyy-MM-dd}" });
+        }
+
+        return Results.Ok(new ExchangeRateResponse(from, to, date, source.ToString(), frequency.ToString(), rate.Value));
+    }
+    catch (Exception ex)
+    {
+        logger.LogError(ex, "Failed to retrieve exchange rate. From={from}, To={to}, Date={date:yyyy-MM-dd}, Source={source}, Frequency={frequency}", from, to, date, source, frequency);
+        return Results.Problem("Failed to retrieve exchange rate.", statusCode: StatusCodes.Status500InternalServerError);
+    }
 });
 
 app.Run();
@@ -100,31 +109,52 @@ namespace ExchangeRate.Api.Infrastructure
     {
         private readonly List<ExchangeRate.Core.Entities.ExchangeRate> _exchangeRates = new();
         private readonly List<ExchangeRate.Core.Entities.PeggedCurrency> _peggedCurrencies = new();
+        private readonly object _syncRoot = new();
 
-        public IQueryable<ExchangeRate.Core.Entities.ExchangeRate> ExchangeRates => _exchangeRates.AsQueryable();
+        public IQueryable<ExchangeRate.Core.Entities.ExchangeRate> ExchangeRates
+        {
+            get
+            {
+                lock (_syncRoot)
+                {
+                    return _exchangeRates.ToList().AsQueryable();
+                }
+            }
+        }
 
         public Task<List<ExchangeRate.Core.Entities.ExchangeRate>> GetExchangeRatesAsync(DateTime minDate, DateTime maxDate)
         {
-            var rates = _exchangeRates
-                .Where(r => r.Date.HasValue && r.Date.Value >= minDate && r.Date.Value < maxDate)
-                .ToList();
+            List<ExchangeRate.Core.Entities.ExchangeRate> rates;
+            lock (_syncRoot)
+            {
+                rates = _exchangeRates
+                    .Where(r => r.Date.HasValue && r.Date.Value >= minDate && r.Date.Value < maxDate)
+                    .ToList();
+            }
 
             return Task.FromResult(rates);
         }
 
         public Task SaveExchangeRatesAsync(IEnumerable<ExchangeRate.Core.Entities.ExchangeRate> rates)
         {
-            foreach (var rate in rates)
+            lock (_syncRoot)
             {
-                var existingRate = _exchangeRates.FirstOrDefault(r =>
-                    r.Date == rate.Date &&
-                    r.CurrencyId == rate.CurrencyId &&
-                    r.Source == rate.Source &&
-                    r.Frequency == rate.Frequency);
-
-                if (existingRate == null)
+                foreach (var rate in rates)
                 {
-                    _exchangeRates.Add(rate);
+                    var existingRate = _exchangeRates.FirstOrDefault(r =>
+                        r.Date == rate.Date &&
+                        r.CurrencyId == rate.CurrencyId &&
+                        r.Source == rate.Source &&
+                        r.Frequency == rate.Frequency);
+
+                    if (existingRate == null)
+                    {
+                        _exchangeRates.Add(rate);
+                    }
+                    else
+                    {
+                        existingRate.Rate = rate.Rate;
+                    }
                 }
             }
 
@@ -133,12 +163,18 @@ namespace ExchangeRate.Api.Infrastructure
 
         public List<ExchangeRate.Core.Entities.PeggedCurrency> GetPeggedCurrencies()
         {
-            return _peggedCurrencies.ToList();
+            lock (_syncRoot)
+            {
+                return _peggedCurrencies.ToList();
+            }
         }
 
         public void AddPeggedCurrency(ExchangeRate.Core.Entities.PeggedCurrency peggedCurrency)
         {
-            _peggedCurrencies.Add(peggedCurrency);
+            lock (_syncRoot)
+            {
+                _peggedCurrencies.Add(peggedCurrency);
+            }
         }
     }
 }

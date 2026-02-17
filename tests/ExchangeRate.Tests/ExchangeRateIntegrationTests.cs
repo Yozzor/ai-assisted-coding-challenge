@@ -988,7 +988,7 @@ public class ExchangeRateIntegrationTests : IDisposable
     /// Tests that very old date with no available data returns an error response.
     /// NOTE: The exact response code depends on implementation - could be 404 or 500.
     /// </summary>
-    [Fact(Skip = "Response varies by implementation - enable after implementing proper error handling")]
+    [Fact]
     public async Task GetRate_VeryOldDateNoData_ReturnsNotFound()
     {
         // Arrange
@@ -1184,6 +1184,193 @@ public class ExchangeRateIntegrationTests : IDisposable
     }
 
     #endregion
+
+    #region Refactor Guard Tests
+
+    /// <summary>
+    /// Enforces the optimization requirement:
+    /// when a daily rate is missing, fetch the full requested month in one provider call.
+    /// </summary>
+    [Fact]
+    public async Task GetRate_WhenDailyRateMissing_FetchesRequestedMonthRangeOnly()
+    {
+        // Arrange
+        var availableDate = new DateTime(2024, 01, 12);
+        var requestedDate = new DateTime(2024, 01, 14);
+        var expectedRate = 1.0856m;
+        var monthStart = new DateTime(2024, 01, 01);
+        var monthEnd = new DateTime(2024, 01, 31);
+
+        _factory.SetupTokenEndpoint();
+        _factory.SetupEcbDailyRatesEndpointWithExactTimeSeriesRange(
+            monthStart,
+            monthEnd,
+            new Dictionary<DateTime, Dictionary<string, decimal>>
+            {
+                { availableDate, new Dictionary<string, decimal> { { "USD", expectedRate } } }
+            });
+
+        // Act
+        var response = await GetClient().GetAsync(
+            $"/api/rates?from=EUR&to=USD&date={requestedDate:yyyy-MM-dd}&source={ExchangeRateSources.ECB}&frequency={ExchangeRateFrequencies.Daily}");
+
+        // Assert
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        var result = await response.Content.ReadFromJsonAsync<ExchangeRateResponse>();
+        result.Should().NotBeNull();
+        result!.Rate.Should().Be(expectedRate);
+        _factory.CountRequestsForPath("/v1/Banks/EUECB/DailyRates/TimeSeries").Should().Be(1);
+    }
+
+    /// <summary>
+    /// Enforces correction behavior:
+    /// when provider returns a corrected value for an existing date, the value must be overwritten.
+    /// </summary>
+    [Fact]
+    public async Task GetRate_WhenProviderSendsCorrectedRate_OverwritesExistingValue()
+    {
+        // Arrange
+        var date = DateTime.UtcNow.Date;
+        var initialRate = 1.1000m;
+        var correctedRate = 1.1500m;
+
+        _factory.SetupTokenEndpoint();
+        _factory.SetupEcbDailyRatesEndpoint(date, new Dictionary<string, decimal>
+        {
+            { "USD", initialRate }
+        });
+
+        // Prime cache/data store with the initial value.
+        var firstResponse = await GetClient().GetAsync(
+            $"/api/rates?from=EUR&to=USD&date={date:yyyy-MM-dd}&source={ExchangeRateSources.ECB}&frequency={ExchangeRateFrequencies.Daily}");
+        firstResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+        var firstResult = await firstResponse.Content.ReadFromJsonAsync<ExchangeRateResponse>();
+        firstResult.Should().NotBeNull();
+        firstResult!.Rate.Should().Be(initialRate);
+
+        // Reconfigure provider to return corrected value and trigger update flow.
+        _factory.ResetWireMock();
+        _factory.SetupTokenEndpoint();
+        _factory.SetupEcbDailyRatesEndpoint(date, new Dictionary<string, decimal>
+        {
+            { "USD", correctedRate }
+        });
+
+        var repository = _factory.Services.GetRequiredService<ExchangeRate.Core.Interfaces.IExchangeRateRepository>();
+        repository.UpdateRates();
+
+        // Assert corrected value is now returned.
+        var secondResponse = await GetClient().GetAsync(
+            $"/api/rates?from=EUR&to=USD&date={date:yyyy-MM-dd}&source={ExchangeRateSources.ECB}&frequency={ExchangeRateFrequencies.Daily}");
+        secondResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+        var secondResult = await secondResponse.Content.ReadFromJsonAsync<ExchangeRateResponse>();
+        secondResult.Should().NotBeNull();
+        secondResult!.Rate.Should().Be(correctedRate);
+    }
+
+    /// <summary>
+    /// Ensures provider token is cached across multiple monthly fetches to reduce auth calls.
+    /// </summary>
+    [Fact]
+    public async Task GetRate_WhenQueryingTwoMonths_UsesSingleTokenRequest()
+    {
+        // Arrange
+        var januaryRequestDate = new DateTime(2024, 01, 15);
+        var februaryRequestDate = new DateTime(2024, 02, 15);
+
+        _factory.SetupTokenEndpoint();
+        _factory.SetupEcbDailyRatesEndpointWithExactTimeSeriesRange(
+            new DateTime(2024, 01, 01),
+            new DateTime(2024, 01, 31),
+            new Dictionary<DateTime, Dictionary<string, decimal>>
+            {
+                { new DateTime(2024, 01, 12), new Dictionary<string, decimal> { { "USD", 1.10m } } }
+            });
+        _factory.SetupEcbDailyRatesEndpointWithExactTimeSeriesRange(
+            new DateTime(2024, 02, 01),
+            new DateTime(2024, 02, 29),
+            new Dictionary<DateTime, Dictionary<string, decimal>>
+            {
+                { new DateTime(2024, 02, 12), new Dictionary<string, decimal> { { "USD", 1.20m } } }
+            });
+
+        // Act
+        var januaryResponse = await GetClient().GetAsync(
+            $"/api/rates?from=EUR&to=USD&date={januaryRequestDate:yyyy-MM-dd}&source={ExchangeRateSources.ECB}&frequency={ExchangeRateFrequencies.Daily}");
+        var februaryResponse = await GetClient().GetAsync(
+            $"/api/rates?from=EUR&to=USD&date={februaryRequestDate:yyyy-MM-dd}&source={ExchangeRateSources.ECB}&frequency={ExchangeRateFrequencies.Daily}");
+
+        // Assert
+        januaryResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+        februaryResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+        _factory.CountRequestsForPath("/connect/token").Should().Be(1);
+    }
+
+    /// <summary>
+    /// Ensures same-month daily queries reuse cached month data and avoid repeated provider calls.
+    /// </summary>
+    [Fact]
+    public async Task GetRate_WhenQueryingTwoDatesInSameMonth_FetchesDailyMonthOnce()
+    {
+        // Arrange
+        var firstDate = new DateTime(2024, 01, 14);
+        var secondDate = new DateTime(2024, 01, 26);
+        var monthStart = new DateTime(2024, 01, 01);
+        var monthEnd = new DateTime(2024, 01, 31);
+
+        _factory.SetupTokenEndpoint();
+        _factory.SetupEcbDailyRatesEndpointWithExactTimeSeriesRange(
+            monthStart,
+            monthEnd,
+            new Dictionary<DateTime, Dictionary<string, decimal>>
+            {
+                { new DateTime(2024, 01, 12), new Dictionary<string, decimal> { { "USD", 1.10m } } },
+                { new DateTime(2024, 01, 25), new Dictionary<string, decimal> { { "USD", 1.20m } } }
+            });
+
+        // Act
+        var firstResponse = await GetClient().GetAsync(
+            $"/api/rates?from=EUR&to=USD&date={firstDate:yyyy-MM-dd}&source={ExchangeRateSources.ECB}&frequency={ExchangeRateFrequencies.Daily}");
+        var secondResponse = await GetClient().GetAsync(
+            $"/api/rates?from=EUR&to=USD&date={secondDate:yyyy-MM-dd}&source={ExchangeRateSources.ECB}&frequency={ExchangeRateFrequencies.Daily}");
+
+        // Assert
+        firstResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+        secondResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+        _factory.CountRequestsForPath("/v1/Banks/EUECB/DailyRates/TimeSeries").Should().Be(1);
+    }
+
+    /// <summary>
+    /// Ensures same-month monthly queries reuse cached month data and avoid repeated provider calls.
+    /// </summary>
+    [Fact]
+    public async Task GetRate_WhenQueryingTwoDatesInSameMonth_FetchesMonthlyMonthOnce()
+    {
+        // Arrange
+        var firstDate = new DateTime(2024, 06, 05);
+        var secondDate = new DateTime(2024, 06, 25);
+        var monthStart = new DateTime(2024, 06, 01);
+        var expectedRate = 25.50m;
+
+        _factory.SetupTokenEndpoint();
+        _factory.SetupEcbMonthlyRatesEndpoint(monthStart, new Dictionary<string, decimal>
+        {
+            { "CZK", expectedRate }
+        });
+
+        // Act
+        var firstResponse = await GetClient().GetAsync(
+            $"/api/rates?from=EUR&to=CZK&date={firstDate:yyyy-MM-dd}&source={ExchangeRateSources.ECB}&frequency={ExchangeRateFrequencies.Monthly}");
+        var secondResponse = await GetClient().GetAsync(
+            $"/api/rates?from=EUR&to=CZK&date={secondDate:yyyy-MM-dd}&source={ExchangeRateSources.ECB}&frequency={ExchangeRateFrequencies.Monthly}");
+
+        // Assert
+        firstResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+        secondResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+        _factory.CountRequestsForPath("/v1/Banks/EUECB/MonthlyRates/2024/6").Should().Be(1);
+    }
+
+    #endregion
 }
 
 /// <summary>
@@ -1302,6 +1489,46 @@ public class ExchangeRateApiFactory : WebApplicationFactory<Program>
                     .WithHeader("Content-Type", "application/json")
                     .WithBody(latestRates));
         }
+    }
+
+    public void SetupEcbDailyRatesEndpointWithExactTimeSeriesRange(
+        DateTime expectedStartDate,
+        DateTime expectedEndDate,
+        Dictionary<DateTime, Dictionary<string, decimal>> ratesByDate)
+    {
+        var ratesJson = BuildRatesJson("EUECB", "EUR", "Indirect", ratesByDate);
+
+        _wireMockServer
+            .Given(Request.Create()
+                .WithPath("/v1/Banks/EUECB/DailyRates/TimeSeries")
+                .WithParam("startDate", new WireMock.Matchers.ExactMatcher(expectedStartDate.ToString("yyyy-MM-dd")))
+                .WithParam("endDate", new WireMock.Matchers.ExactMatcher(expectedEndDate.ToString("yyyy-MM-dd")))
+                .UsingGet())
+            .RespondWith(Response.Create()
+                .WithStatusCode(200)
+                .WithHeader("Content-Type", "application/json")
+                .WithBody(ratesJson));
+
+        if (ratesByDate.Any())
+        {
+            var latestDate = ratesByDate.Keys.Max();
+            var latestRates = BuildRatesJson("EUECB", "EUR", "Indirect", latestDate, ratesByDate[latestDate]);
+
+            _wireMockServer
+                .Given(Request.Create()
+                    .WithPath("/v1/Banks/EUECB/DailyRates/Latest")
+                    .UsingGet())
+                .RespondWith(Response.Create()
+                    .WithStatusCode(200)
+                    .WithHeader("Content-Type", "application/json")
+                    .WithBody(latestRates));
+        }
+    }
+
+    public int CountRequestsForPath(string path)
+    {
+        return _wireMockServer.LogEntries.Count(
+            x => string.Equals(x.RequestMessage.Path, path, StringComparison.OrdinalIgnoreCase));
     }
 
     #endregion

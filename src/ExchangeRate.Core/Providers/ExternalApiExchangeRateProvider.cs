@@ -26,6 +26,9 @@ namespace ExchangeRate.Core.Providers
         private readonly HttpClient _httpClient;
         private readonly ExternalExchangeRateApiConfig _externalExchangeRateApiConfig;
         private readonly JsonSerializerOptions _jsonSerializerOptions;
+        private readonly SemaphoreSlim _tokenLock = new(1, 1);
+        private string? _cachedToken;
+        private DateTime _cachedTokenExpiresAtUtc = DateTime.MinValue;
 
         public abstract CurrencyTypes Currency { get; }
 
@@ -186,38 +189,60 @@ namespace ExchangeRate.Core.Providers
 
         private async Task<string> GetTokenAsync(CancellationToken cancellationToken = default)
         {
-            using var tokenRequestContent = new FormUrlEncodedContent(
-                new Dictionary<string, string>
-                {
-                    { "grant_type", "client_credentials" },
-                    { "client_id", _externalExchangeRateApiConfig.ClientId },
-                    { "client_secret", _externalExchangeRateApiConfig.ClientSecret },
-                    { "scope", "fx_api" },
-                });
+            if (!string.IsNullOrWhiteSpace(_cachedToken) && DateTime.UtcNow < _cachedTokenExpiresAtUtc)
+                return _cachedToken;
 
-            using var response = await _httpClient.PostAsync(_externalExchangeRateApiConfig.TokenEndpoint, tokenRequestContent, cancellationToken);
-
-            if (!response.IsSuccessStatusCode)
+            await _tokenLock.WaitAsync(cancellationToken);
+            try
             {
-                var responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
-                throw new HttpRequestException(
-                    $"Exchange rate API token request failed. " +
-                    $"BankId: {BankId}, " +
-                    $"Source: {Source}, " +
-                    $"TokenEndpoint: {_externalExchangeRateApiConfig.TokenEndpoint}, " +
-                    $"ClientId: {_externalExchangeRateApiConfig.ClientId}, " +
-                    $"StatusCode: {(int)response.StatusCode} ({response.StatusCode}), " +
-                    $"ReasonPhrase: {response.ReasonPhrase}, " +
-                    $"ResponseBody: {responseBody}");
-            }
+                if (!string.IsNullOrWhiteSpace(_cachedToken) && DateTime.UtcNow < _cachedTokenExpiresAtUtc)
+                    return _cachedToken;
 
-            var tokenResponse = await response.Content.ReadFromJsonAsync<TokenResponse>(cancellationToken: cancellationToken);
-            return tokenResponse.access_token;
+                using var tokenRequestContent = new FormUrlEncodedContent(
+                    new Dictionary<string, string>
+                    {
+                        { "grant_type", "client_credentials" },
+                        { "client_id", _externalExchangeRateApiConfig.ClientId },
+                        { "client_secret", _externalExchangeRateApiConfig.ClientSecret },
+                        { "scope", "fx_api" },
+                    });
+
+                using var response = await _httpClient.PostAsync(_externalExchangeRateApiConfig.TokenEndpoint, tokenRequestContent, cancellationToken);
+
+                if (!response.IsSuccessStatusCode)
+                {
+                    var responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
+                    throw new HttpRequestException(
+                        $"Exchange rate API token request failed. " +
+                        $"BankId: {BankId}, " +
+                        $"Source: {Source}, " +
+                        $"TokenEndpoint: {_externalExchangeRateApiConfig.TokenEndpoint}, " +
+                        $"ClientId: {_externalExchangeRateApiConfig.ClientId}, " +
+                        $"StatusCode: {(int)response.StatusCode} ({response.StatusCode}), " +
+                        $"ReasonPhrase: {response.ReasonPhrase}, " +
+                        $"ResponseBody: {responseBody}");
+                }
+
+                var tokenResponse = await response.Content.ReadFromJsonAsync<TokenResponse>(cancellationToken: cancellationToken);
+                if (tokenResponse is null || string.IsNullOrWhiteSpace(tokenResponse.access_token))
+                    throw new HttpRequestException($"Exchange rate API token response did not contain a valid access token. Source: {Source}, BankId: {BankId}.");
+
+                var expiresInSeconds = tokenResponse.expires_in > 0 ? tokenResponse.expires_in : 3600;
+                _cachedToken = tokenResponse.access_token;
+                _cachedTokenExpiresAtUtc = DateTime.UtcNow.AddSeconds(expiresInSeconds - Math.Min(60, expiresInSeconds / 10));
+
+                return _cachedToken;
+            }
+            finally
+            {
+                _tokenLock.Release();
+            }
         }
 
         record TokenResponse
         {
             public string access_token { get; set; }
+            public int expires_in { get; set; }
         }
 
         record ExchangeRates
